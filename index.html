@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM Monitor</title>
+<style>
+  :root { --bg:#f7f7f8; --card:#fff; --fg:#1d1d1f; --muted:#6e6e73; --grid:#e5e5ea;
+          --c1:#2f6fed; --c2:#e8590c; --c3:#2b9348; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111214; --card:#1c1d20; --fg:#f2f2f2; --muted:#9a9aa0; --grid:#2c2d31;
+            --c1:#6a9bff; --c2:#ff8a4c; --c3:#5cc97b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--fg);
+         font:14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:1100px; margin:0 auto; }
+  header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin-bottom:12px; }
+  h1 { font-size:18px; margin:0; }
+  .muted { color:var(--muted); }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:12px; margin-bottom:12px; }
+  .card { background:var(--card); border-radius:10px; padding:12px 14px; }
+  .tile .v { font-size:24px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .charts { display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:12px; margin-bottom:12px; }
+  .card h2 { font-size:13px; font-weight:600; margin:0 0 6px; }
+  .legend span { margin-right:10px; font-size:12px; }
+  .legend i { display:inline-block; width:10px; height:3px; vertical-align:middle; margin-right:4px; }
+  canvas { width:100%; height:180px; display:block; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:6px 4px; border-bottom:1px solid var(--grid); font-variant-numeric:tabular-nums; }
+  th { color:var(--muted); font-weight:500; }
+  button { background:var(--card); color:var(--fg); border:1px solid var(--grid); border-radius:6px; padding:4px 10px; cursor:pointer; }
+  button[aria-pressed="true"] { border-color:var(--c1); color:var(--c1); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>LLM Monitor <span class="muted" id="host"></span></h1>
+    <div role="group" aria-label="기간">
+      <button data-min="10">10분</button><button data-min="60" aria-pressed="true">1시간</button><button data-min="1440">24시간</button>
+    </div>
+  </header>
+
+  <section class="tiles">
+    <div class="card tile"><div class="muted">CPU</div><div class="v" id="t-cpu">–</div></div>
+    <div class="card tile"><div class="muted">RAM</div><div class="v" id="t-ram">–</div><div class="muted" id="t-ram2"></div></div>
+    <div class="card tile"><div class="muted">Swap</div><div class="v" id="t-swap">–</div></div>
+    <div class="card tile"><div class="muted">GPU</div><div class="v" id="t-gpu">–</div><div class="muted" id="t-gpu2"></div></div>
+  </section>
+
+  <section class="charts">
+    <div class="card"><h2>사용률 (%)</h2><div class="legend" id="l-util"></div><canvas id="c-util"></canvas></div>
+    <div class="card"><h2>메모리 (GB)</h2><div class="legend" id="l-mem"></div><canvas id="c-mem"></canvas></div>
+    <div class="card"><h2>GPU 온도 (°C)</h2><div class="legend" id="l-temp"></div><canvas id="c-temp"></canvas></div>
+  </section>
+
+  <section class="card">
+    <h2>Ollama 로드된 모델</h2>
+    <table><thead><tr><th>모델</th><th>크기</th><th>GPU</th><th>Context</th></tr></thead><tbody id="models"></tbody></table>
+  </section>
+</main>
+<script>
+let minutes = 60, history = [], now = null;
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const fmt = (v, d = 1) => v == null ? "–" : v.toFixed(d);
+
+function legend(id, series) {
+  document.getElementById(id).innerHTML =
+    series.map(s => `<span><i style="background:${css(s.color)}"></i>${s.label}</span>`).join("");
+}
+
+// Minimal line chart on canvas; series = [{key, label, color}], yMax fixed or auto
+function chart(id, rows, series, yMax) {
+  const c = document.getElementById(id), g = c.getContext("2d"), dpr = devicePixelRatio || 1;
+  const W = c.width = c.clientWidth * dpr, H = c.height = c.clientHeight * dpr;
+  g.clearRect(0, 0, W, H);
+  const pad = { l: 36 * dpr, r: 8 * dpr, t: 6 * dpr, b: 18 * dpr };
+  const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+  const vals = rows.flatMap(r => series.map(s => r[s.key])).filter(v => v != null);
+  const max = yMax || Math.max(1, ...vals) * 1.1;
+  const t1 = Date.now() / 1000, t0 = t1 - minutes * 60;
+  const x = t => pad.l + (t - t0) / (t1 - t0) * pw, y = v => pad.t + ph - v / max * ph;
+
+  g.font = `${11 * dpr}px system-ui`; g.fillStyle = css("--muted"); g.strokeStyle = css("--grid"); g.lineWidth = dpr;
+  for (let i = 0; i <= 4; i++) {
+    const v = max * i / 4, yy = y(v);
+    g.beginPath(); g.moveTo(pad.l, yy); g.lineTo(W - pad.r, yy); g.stroke();
+    g.fillText(v.toFixed(max < 10 ? 1 : 0), 2 * dpr, yy + 4 * dpr);
+  }
+  g.fillText(new Date(t0 * 1000).toLocaleTimeString(), pad.l, H - 4 * dpr);
+  const tn = new Date(t1 * 1000).toLocaleTimeString();
+  g.fillText(tn, W - pad.r - g.measureText(tn).width, H - 4 * dpr);
+
+  for (const s of series) {
+    g.strokeStyle = css(s.color); g.lineWidth = 2 * dpr; g.beginPath();
+    let on = false, prev = null;
+    for (const r of rows) {
+      const v = r[s.key];
+      // break the line on missing values or gaps (monitor was off)
+      if (v == null || (prev && r.time - prev > 30)) { on = false; }
+      if (v != null) { on ? g.lineTo(x(r.time), y(v)) : g.moveTo(x(r.time), y(v)); on = true; }
+      prev = r.time;
+    }
+    g.stroke();
+  }
+}
+
+function render() {
+  const t0 = Date.now() / 1000 - minutes * 60;
+  const rows = history.filter(r => r.time >= t0);
+  const util = [{ key: "cpu", label: "CPU", color: "--c1" }, { key: "gpu_util", label: "GPU", color: "--c2" }];
+  const mem = [{ key: "ram_used_gb", label: "RAM 사용", color: "--c1" }, { key: "gpu_mem_used_gb", label: "GPU 메모리", color: "--c2" }];
+  const temp = [{ key: "gpu_temp", label: "GPU", color: "--c2" }];
+  if (!rows.some(r => r.gpu_mem_used_gb != null)) mem.pop();  // unified memory (Mac, DGX Spark): RAM line covers it
+  legend("l-util", util); legend("l-mem", mem); legend("l-temp", temp);
+  chart("c-util", rows, util, 100);
+  chart("c-mem", rows, mem, now ? now.ram_total_gb : null);
+  chart("c-temp", rows, temp, null);
+}
+
+function renderNow() {
+  if (!now || !now.time) return;
+  document.getElementById("t-cpu").textContent = fmt(now.cpu) + "%";
+  document.getElementById("t-ram").textContent = fmt(now.ram_pct) + "%";
+  document.getElementById("t-ram2").textContent = `${fmt(now.ram_used_gb)} / ${fmt(now.ram_total_gb)} GB · 여유 ${fmt(now.ram_avail_gb)} GB`;
+  document.getElementById("t-swap").textContent = fmt(now.swap_pct) + "%";
+  const g = (now.gpus || [])[0];
+  document.getElementById("t-gpu").textContent = g ? fmt(g.util, 0) + "%" : "–";
+  document.getElementById("t-gpu2").textContent = !g ? (now.gpus === null ? "nvidia-smi 실패" : "NVIDIA GPU 없음")
+    : `${g.name} · ${fmt(g.temp, 0)}°C · ` + (g.mem_used_gb == null ? "통합 메모리" : `${fmt(g.mem_used_gb)} / ${fmt(g.mem_total_gb)} GB`);
+  const tb = document.getElementById("models");
+  tb.innerHTML = "";
+  const msg = now.models === null ? "Ollama에 연결할 수 없음" : !now.models.length ? "로드된 모델 없음" : null;
+  if (msg) { tb.innerHTML = `<tr><td colspan="4" class="muted"></td></tr>`; tb.querySelector("td").textContent = msg; return; }
+  for (const m of now.models) {
+    const tr = tb.insertRow();
+    [m.name, fmt(m.size_gb) + " GB", fmt(m.gpu_pct, 0) + "%", m.ctx ?? "?"].forEach(v => tr.insertCell().textContent = v);
+  }
+}
+
+async function poll() {
+  try {
+    const since = history.length ? history[history.length - 1].time : 0;
+    const [rows, n] = await Promise.all([fetch("/api/history?since=" + since).then(r => r.json()), fetch("/api/now").then(r => r.json())]);
+    const cutoff = Date.now() / 1000 - 86400;
+    history = history.concat(rows).filter(r => r.time >= cutoff);
+    now = n;
+    renderNow(); render();
+  } catch (e) { /* server restarting; try again next tick */ }
+}
+
+document.querySelectorAll("button[data-min]").forEach(b => b.onclick = () => {
+  minutes = +b.dataset.min;
+  document.querySelectorAll("button[data-min]").forEach(x => x.setAttribute("aria-pressed", x === b));
+  render();
+});
+addEventListener("resize", render);
+poll(); setInterval(poll, 2000);
+</script>
+</body>
+</html>

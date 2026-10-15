@@ -1,0 +1,10 @@
+# build outputs / venvs
+dist/
+build/
+.build-venv/
+.venv/
+__pycache__/
+# local data
+history.csv
+# machine-specific launchers (contain absolute paths)
+*.desktop
