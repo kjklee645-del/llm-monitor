@@ -24,7 +24,7 @@
   .charts { display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:12px; margin-bottom:12px; }
   .card h2 { font-size:13px; font-weight:600; margin:0 0 6px; }
   .legend span { margin-right:10px; font-size:12px; }
-  .legend i { display:inline-block; width:10px; height:3px; vertical-align:middle; margin-right:4px; }
+  .legend i { display:inline-block; width:10px; height:0; border-top:3px solid; vertical-align:middle; margin-right:4px; }
   canvas { width:100%; height:180px; display:block; }
   table { width:100%; border-collapse:collapse; }
   th, td { text-align:left; padding:6px 4px; border-bottom:1px solid var(--grid); font-variant-numeric:tabular-nums; }
@@ -53,6 +53,14 @@
     <div class="card"><h2>사용률 (%)</h2><div class="legend" id="l-util"></div><canvas id="c-util"></canvas></div>
     <div class="card"><h2>메모리 (GB)</h2><div class="legend" id="l-mem"></div><canvas id="c-mem"></canvas></div>
     <div class="card"><h2>GPU 온도 (°C)</h2><div class="legend" id="l-temp"></div><canvas id="c-temp"></canvas></div>
+    <div class="card" id="tok-card" hidden><h2>생성 속도 (tok/s)</h2><div class="legend" id="l-tok"></div><canvas id="c-tok"></canvas></div>
+  </section>
+
+  <section class="tiles" id="peers" aria-label="연결된 노드"></section>
+
+  <section class="card" id="llm-card" style="margin-bottom:12px" hidden>
+    <h2>vLLM · 분산 모델</h2>
+    <table><thead><tr><th>모델</th><th>엔진</th><th>실행 노드</th><th>tok/s</th><th>노드별 GPU 메모리</th></tr></thead><tbody id="llms"></tbody></table>
   </section>
 
   <section class="card">
@@ -67,7 +75,7 @@ const fmt = (v, d = 1) => v == null ? "–" : v.toFixed(d);
 
 function legend(id, series) {
   document.getElementById(id).innerHTML =
-    series.map(s => `<span><i style="background:${css(s.color)}"></i>${s.label}</span>`).join("");
+    series.map(s => `<span><i style="border-top-color:${css(s.color)};border-top-style:${s.dash ? "dotted" : "solid"}"></i>${s.label.replace(/</g, "&lt;")}</span>`).join("");
 }
 
 // Minimal line chart on canvas; series = [{key, label, color}], yMax fixed or auto
@@ -77,8 +85,10 @@ function chart(id, rows, series, yMax) {
   g.clearRect(0, 0, W, H);
   const pad = { l: 36 * dpr, r: 8 * dpr, t: 6 * dpr, b: 18 * dpr };
   const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
-  const vals = rows.flatMap(r => series.map(s => r[s.key])).filter(v => v != null);
-  const max = yMax || Math.max(1, ...vals) * 1.1;
+  // a loop, not Math.max(...vals): 24h of several series exceeds the argument limit
+  let top = 1;
+  for (const r of rows) for (const s of series) if (r[s.key] > top) top = r[s.key];
+  const max = yMax || top * 1.1;
   const t1 = Date.now() / 1000, t0 = t1 - minutes * 60;
   const x = t => pad.l + (t - t0) / (t1 - t0) * pw, y = v => pad.t + ph - v / max * ph;
 
@@ -94,6 +104,7 @@ function chart(id, rows, series, yMax) {
 
   for (const s of series) {
     g.strokeStyle = css(s.color); g.lineWidth = 2 * dpr; g.beginPath();
+    g.setLineDash(s.dash ? [s.dash * dpr, 3 * dpr] : []);
     let on = false, prev = null;
     for (const r of rows) {
       const v = r[s.key];
@@ -104,6 +115,7 @@ function chart(id, rows, series, yMax) {
     }
     g.stroke();
   }
+  g.setLineDash([]);
 }
 
 function render() {
@@ -113,9 +125,20 @@ function render() {
   const mem = [{ key: "ram_used_gb", label: "RAM 사용", color: "--c1" }, { key: "gpu_mem_used_gb", label: "GPU 메모리", color: "--c2" }];
   const temp = [{ key: "gpu_temp", label: "GPU", color: "--c2" }];
   if (!rows.some(r => r.gpu_mem_used_gb != null)) mem.pop();  // unified memory (Mac, DGX Spark): RAM line covers it
+  // linked machines: same color per metric, dashed line; found from the rows so past data stays after unplugging
+  const keys = new Set();
+  for (const r of rows) for (const k in r) keys.add(k);
+  const hosts = [...keys].filter(k => k.endsWith(".ram_used_gb")).map(k => k.slice(0, -".ram_used_gb".length)).sort();
+  hosts.forEach((h, i) => {
+    const more = (list, base) => list.push(...base.map(s => ({ key: `${h}.${s.key}`, label: `${h} ${s.label}`, color: s.color, dash: 3 + 5 * i })));
+    more(util, util.slice(0, 2)); more(mem, mem.filter(s => !s.dash)); more(temp, temp.slice(0, 1));
+  });
+  const tok = [{ key: "tok_s", label: "vLLM 생성", color: "--c3" }];
+  document.getElementById("tok-card").hidden = !keys.has("tok_s");
+  legend("l-tok", tok); chart("c-tok", rows, tok, null);
   legend("l-util", util); legend("l-mem", mem); legend("l-temp", temp);
   chart("c-util", rows, util, 100);
-  chart("c-mem", rows, mem, now ? now.ram_total_gb : null);
+  chart("c-mem", rows, mem, now && now.time ? Math.max(now.ram_total_gb, ...now.peers.map(p => p.ram_total_gb || 0)) : null);
   chart("c-temp", rows, temp, null);
 }
 
@@ -129,6 +152,7 @@ function renderNow() {
   document.getElementById("t-gpu").textContent = g ? fmt(g.util, 0) + "%" : "–";
   document.getElementById("t-gpu2").textContent = !g ? (now.gpus === null ? "nvidia-smi 실패" : "NVIDIA GPU 없음")
     : `${g.name} · ${fmt(g.temp, 0)}°C · ` + (g.mem_used_gb == null ? "통합 메모리" : `${fmt(g.mem_used_gb)} / ${fmt(g.mem_total_gb)} GB`);
+  renderCluster();
   const tb = document.getElementById("models");
   tb.innerHTML = "";
   const msg = now.models === null ? "Ollama에 연결할 수 없음" : !now.models.length ? "로드된 모델 없음" : null;
@@ -136,6 +160,33 @@ function renderNow() {
   for (const m of now.models) {
     const tr = tb.insertRow();
     [m.name, fmt(m.size_gb) + " GB", fmt(m.gpu_pct, 0) + "%", m.ctx ?? "?"].forEach(v => tr.insertCell().textContent = v);
+  }
+}
+
+function renderCluster() {
+  document.getElementById("host").textContent = now.peers.length ? now.host : "";
+  const box = document.getElementById("peers");
+  box.innerHTML = "";
+  const add = (parent, cls, text) => { const d = document.createElement("div"); d.className = cls; d.textContent = text; parent.append(d); };
+  for (const p of now.peers) {
+    const card = document.createElement("div"), g = (p.gpus || [])[0];
+    card.className = "card tile";
+    add(card, "muted", `연결된 노드 · ${p.host} (${p.addr})`);
+    if (!p.ok) { add(card, "v", "데이터 없음"); add(card, "muted", p.error || "연결 중…"); }
+    else {
+      add(card, "v", `GPU ${g ? fmt(g.util, 0) + "%" : "–"} · RAM ${fmt(p.ram_pct)}%`);
+      add(card, "muted", `${fmt(p.ram_used_gb)} / ${fmt(p.ram_total_gb)} GB · 여유 ${fmt(p.ram_avail_gb)} GB · CPU ${fmt(p.cpu)}%` + (g ? ` · ${fmt(g.temp, 0)}°C` : ""));
+      for (const m of p.models || []) add(card, "muted", `Ollama: ${m.name} ${fmt(m.size_gb)} GB`);
+    }
+    box.append(card);
+  }
+  document.getElementById("llm-card").hidden = !now.llms.length;
+  const tb = document.getElementById("llms");
+  tb.innerHTML = "";
+  for (const m of now.llms) {
+    const tr = tb.insertRow(), n = m.parts.length;
+    [m.name, m.engine, `${n} / ${m.nodes}대` + (n < m.nodes ? " ⚠ 일부 노드 없음" : ""), fmt(m.tok_s),
+     m.parts.map(p => `${p.host} ${fmt(p.gpu_gb)} GB`).join(" · ")].forEach(v => tr.insertCell().textContent = v);
   }
 }
 

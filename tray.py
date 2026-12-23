@@ -20,11 +20,12 @@ def label(s):
 
 
 def models_text(s, sep="\n"):
-    if s["models"] is None:
-        return "Ollama 연결 안 됨"
-    if not s["models"]:
-        return "로드된 모델 없음"
-    return sep.join(f"{m['name']}  {m['size_gb']:.1f} GB" for m in s["models"])
+    lines = [f"{m['name']}  {sum(p['gpu_gb'] for p in m['parts']):.1f} GB  ({len(m['parts'])}/{m['nodes']}대)"
+             + ("" if m["tok_s"] is None else f"  {m['tok_s']:.1f} tok/s") for m in s["llms"]]
+    lines += [f"{m['name']}  {m['size_gb']:.1f} GB" for m in s["models"] or []]
+    if not lines:
+        return "Ollama 연결 안 됨" if s["models"] is None else "로드된 모델 없음"
+    return sep.join(lines)
 
 
 def open_window(*_):

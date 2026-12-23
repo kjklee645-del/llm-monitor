@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Web UI + history for the LLM monitor.
 Usage: python3 web.py [port=8765] [interval_sec=2]   then open http://localhost:8765
-Samples are appended to history.csv next to this file.
+Samples are appended to history.csv (this machine) and history_extra.jsonl (linked machines, tok/s) next to this file.
 """
 import csv, json, os, shutil, subprocess, sys, threading, time, urllib.request, webbrowser
 from collections import deque
@@ -18,6 +18,7 @@ RES_DIR = getattr(sys, "_MEIPASS", HERE)
 DATA_DIR = os.path.join(os.path.expanduser("~"), ".llm-monitor") if getattr(sys, "frozen", False) else HERE
 os.makedirs(DATA_DIR, exist_ok=True)
 CSV_PATH = os.path.join(DATA_DIR, "history.csv")
+EXTRA_PATH = os.path.join(DATA_DIR, "history_extra.jsonl")
 FIELDS = ["time", "cpu", "ram_pct", "ram_used_gb", "swap_pct", "gpu_util", "gpu_temp", "gpu_mem_used_gb", "models"]
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 INTERVAL = float(sys.argv[2]) if len(sys.argv) > 2 else 2.0
@@ -37,6 +38,19 @@ def flat(s):
             "models": ";".join(f"{m['name']}({m['size_gb']:.1f}GB)" for m in s["models"] or [])}
 
 
+def extra(s):
+    """Linked machines and tok/s, as flat keys like "spark-c864.gpu_util"; {} when there are none."""
+    x = {}
+    for p in s["peers"]:
+        if p["ok"]:
+            r = flat(p)
+            x.update({f"{p['host']}.{k}": r[k] for k in ("cpu", "ram_used_gb", "gpu_util", "gpu_temp", "gpu_mem_used_gb")})
+    rates = [m["tok_s"] for m in s["llms"] if m["tok_s"] is not None]
+    if rates:
+        x["tok_s"] = round(sum(rates), 1)
+    return x
+
+
 def load_history():
     if not os.path.exists(CSV_PATH):
         return
@@ -49,24 +63,37 @@ def load_history():
                 continue  # skip corrupt / old-format rows
             if r["time"] and r["time"] >= cutoff:
                 history.append(r)
+    if not os.path.exists(EXTRA_PATH):
+        return
+    by_time = {r["time"]: r for r in history}
+    with open(EXTRA_PATH, encoding="utf-8") as f:
+        for line in f:
+            try:
+                x = json.loads(line)
+                by_time.get(x["time"], {}).update(x)
+            except (ValueError, KeyError, TypeError):
+                continue  # half-written line
 
 
 def sampler():
     global latest
     psutil.cpu_percent()  # first call always returns 0; prime it
     new_file = not os.path.exists(CSV_PATH)
-    with open(CSV_PATH, "a", newline="", encoding="utf-8") as f:
+    with open(CSV_PATH, "a", newline="", encoding="utf-8") as f, open(EXTRA_PATH, "a", encoding="utf-8") as fx:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         if new_file:
             w.writeheader()
         while True:
             time.sleep(INTERVAL)
             s = stats()
-            row = flat(s)
+            row, x = flat(s), extra(s)
             latest = s
-            history.append(row)
+            history.append({**row, **x})
             w.writerow(row)
             f.flush()
+            if x:
+                fx.write(json.dumps({"time": row["time"], **x}) + "\n")
+                fx.flush()
 
 
 APP_BROWSERS = [  # Chromium-based browsers support --app: a standalone window without tabs/address bar

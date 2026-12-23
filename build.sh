@@ -12,5 +12,5 @@ else
   MODE="--windowed --onefile --name llm-monitor"           # -> dist/llm-monitor
 fi
 .build-venv/bin/pip install -q pyinstaller psutil pywebview
-.build-venv/bin/pyinstaller $MODE --add-data "$PWD/index.html:." --distpath dist --workpath build --specpath build web.py
+.build-venv/bin/pyinstaller $MODE --add-data "$PWD/index.html:." --add-data "$PWD/llm_monitor.py:." --distpath dist --workpath build --specpath build web.py
 echo "Done: $(pwd)/dist"

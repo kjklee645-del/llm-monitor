@@ -6,5 +6,6 @@ build/
 __pycache__/
 # local data
 history.csv
+history_extra.jsonl
 # machine-specific launchers (contain absolute paths)
 *.desktop
